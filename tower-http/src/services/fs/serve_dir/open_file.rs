@@ -87,18 +87,12 @@ pub(super) async fn open_file<B: Backend>(
             .headers()
             .get(header::IF_MATCH)
             .and_then(IfMatch::from_header_value),
-        if_unmodified_since: req
-            .headers()
-            .get(header::IF_UNMODIFIED_SINCE)
-            .and_then(IfUnmodifiedSince::from_header_value),
+        if_unmodified_since: IfUnmodifiedSince::from_headers(req.headers()),
         if_none_match: req
             .headers()
             .get(header::IF_NONE_MATCH)
             .and_then(IfNoneMatch::from_header_value),
-        if_modified_since: req
-            .headers()
-            .get(header::IF_MODIFIED_SINCE)
-            .and_then(IfModifiedSince::from_header_value),
+        if_modified_since: IfModifiedSince::from_headers(req.headers()),
     };
     let if_range = IfRange::from_headers(req.headers());
 

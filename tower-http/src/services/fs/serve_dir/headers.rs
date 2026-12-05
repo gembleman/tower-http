@@ -164,6 +164,18 @@ impl LastModified {
     }
 }
 
+/// The HTTP-date of a header that must carry exactly one date. Several fields or a
+/// comma-joined value are a list, not a date, so the header is ignored (RFC 9110 section
+/// 13.1.3, 13.1.4).
+fn single_http_date(headers: &http::HeaderMap, name: http::header::HeaderName) -> Option<HttpDate> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    first.to_str().ok()?.parse().ok()
+}
+
 pub(super) struct IfModifiedSince(HttpDate);
 
 impl IfModifiedSince {
@@ -172,11 +184,10 @@ impl IfModifiedSince {
         self.0 < last_modified.0
     }
 
-    /// Convert a header value into a IfModifiedSince. Invalid values are silently ignored
-    pub(super) fn from_header_value(value: &HeaderValue) -> Option<IfModifiedSince> {
-        let value = value.to_str().ok()?;
-        let date = value.parse().ok()?;
-        Some(IfModifiedSince(date))
+    /// Read the `If-Modified-Since` field. Ignored (`None`) unless exactly one field is present and
+    /// it is a valid HTTP-date (RFC 9110 section 13.1.3).
+    pub(super) fn from_headers(headers: &http::HeaderMap) -> Option<IfModifiedSince> {
+        single_http_date(headers, http::header::IF_MODIFIED_SINCE).map(IfModifiedSince)
     }
 }
 
@@ -188,11 +199,10 @@ impl IfUnmodifiedSince {
         self.0 >= last_modified.0
     }
 
-    /// Convert a header value into a IfUnmodifiedSince. Invalid values are silently ignored
-    pub(super) fn from_header_value(value: &HeaderValue) -> Option<IfUnmodifiedSince> {
-        let value = value.to_str().ok()?;
-        let date = value.parse().ok()?;
-        Some(IfUnmodifiedSince(date))
+    /// Read the `If-Unmodified-Since` field. Ignored (`None`) unless exactly one field is present and
+    /// it is a valid HTTP-date (RFC 9110 section 13.1.4).
+    pub(super) fn from_headers(headers: &http::HeaderMap) -> Option<IfUnmodifiedSince> {
+        single_http_date(headers, http::header::IF_UNMODIFIED_SINCE).map(IfUnmodifiedSince)
     }
 }
 

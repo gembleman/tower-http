@@ -24,7 +24,12 @@ Branch `fsrs` is upstream main plus the merged open PRs #774, #773, #757, #759, 
    can include a change counter that moves while the date stays the same, so the date is not a
    strong validator. RFC 9110 section 13.1.5 (a date is only usable when it is a strong
    validator).
-6. A single suffix-range with a non-zero length on an empty file is answered 200 with the empty
+6. `If-Modified-Since` and `If-Unmodified-Since` are used only when exactly one field is present
+   and it is a valid HTTP-date (`headers.rs` `single_http_date`). Several fields or a
+   comma-joined value are ignored instead of taking the first field. RFC 9110 section 13.1.3,
+   13.1.4 ("MUST ignore ... if the field value is not a valid HTTP-date" or has more than one
+   member).
+7. A single suffix-range with a non-zero length on an empty file is answered 200 with the empty
    body (`open_file.rs` `try_parse_range`). It is satisfiable, but a 206 cannot be written in
    Content-Range for zero bytes. `bytes=0-0`, `bytes=0-` and `bytes=-0` stay 416.
    RFC 9110 section 14.1.1 ("the only satisfiable form of range-spec in a GET request is a

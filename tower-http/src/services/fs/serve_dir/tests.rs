@@ -1014,6 +1014,43 @@ async fn last_modified() {
 }
 
 #[tokio::test]
+async fn date_preconditions_use_only_a_single_valid_field() {
+    // RFC 9110 section 13.1.3, 13.1.4: more than one field is not an HTTP-date, ignore it.
+    let old = "Fri, 09 Aug 1996 14:21:40 GMT";
+    let future = "Fri, 01 Jan 2100 00:00:00 GMT";
+    let get = |name: header::HeaderName, values: &[&str]| {
+        let mut req = Request::builder().uri("/README.md");
+        for v in values {
+            req = req.header(name.clone(), *v);
+        }
+        ServeDir::new(REPO_ROOT).oneshot(req.body(Body::empty()).unwrap())
+    };
+
+    // Two If-Modified-Since fields (first newer than the file, second older) -> ignored.
+    let res = get(header::IF_MODIFIED_SINCE, &[future, old])
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    // A comma-joined value is not a date either.
+    let joined = format!("{future}, {old}");
+    let res = get(header::IF_MODIFIED_SINCE, &[&joined]).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    // A single valid field still applies.
+    let res = get(header::IF_MODIFIED_SINCE, &[future]).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+
+    // Two If-Unmodified-Since fields, older first -> ignored, no 412.
+    let res = get(header::IF_UNMODIFIED_SINCE, &[old, future])
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = get(header::IF_UNMODIFIED_SINCE, &[old]).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
+    let res = get(header::IF_UNMODIFIED_SINCE, &[future]).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn with_fallback_svc() {
     async fn fallback<B>(req: Request<B>) -> Result<Response<Body>, Infallible> {
         Ok(Response::new(Body::from(format!(
@@ -1975,7 +2012,7 @@ async fn if_match_takes_precedence_over_if_unmodified_since() {
     let req = Request::builder()
         .uri("/README.md")
         .header(header::IF_MATCH, "\"not-a-real-etag\"")
-        .header(header::IF_UNMODIFIED_SINCE, "Sun, 01 Jan 2100 00:00:00 GMT")
+        .header(header::IF_UNMODIFIED_SINCE, "Fri, 01 Jan 2100 00:00:00 GMT")
         .body(Body::empty())
         .unwrap();
     let res = svc.oneshot(req).await.unwrap();
