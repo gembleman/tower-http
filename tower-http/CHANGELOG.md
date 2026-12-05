@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   served when `If-Range` is absent or matches the file's `ETag` (strong comparison)
   or `Last-Modified` date; otherwise the full file is sent with `200 OK`
 - `fs`: `ServeDir` now treats a `HEAD` request for an invalid filename (such as one containing `%00`) like `GET`: it calls the fallback or returns `404` instead of `500`
+- `fs`: `ServeDir` and `ServeFile` now read the first chunk of a file before returning the
+  response, which avoids a delay of about 40 ms on Linux keep-alive connections without
+  `TCP_NODELAY` for files of up to two chunks. The body reports its exact size and no longer reads past the end of the file.
+  An error reading that first chunk now fails the request instead of the body
 
 # 0.7.1
 
