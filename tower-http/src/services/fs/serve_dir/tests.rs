@@ -1740,20 +1740,17 @@ async fn if_range_matching_validator_returns_range() {
         .unwrap();
     let res = svc.oneshot(req).await.unwrap();
     let etag = res.headers().get(header::ETAG).unwrap().clone();
-    let last_modified = res.headers().get(header::LAST_MODIFIED).unwrap().clone();
 
-    for if_range in [etag, last_modified] {
-        let svc = ServeDir::new(REPO_ROOT);
-        let req = Request::builder()
-            .uri("/README.md")
-            .header(header::RANGE, "bytes=0-9")
-            .header(header::IF_RANGE, &if_range)
-            .body(Body::empty())
-            .unwrap();
-        let res = svc.oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT, "{if_range:?}");
-        assert_eq!(res.headers()["content-length"], "10");
-    }
+    let svc = ServeDir::new(REPO_ROOT);
+    let req = Request::builder()
+        .uri("/README.md")
+        .header(header::RANGE, "bytes=0-9")
+        .header(header::IF_RANGE, &etag)
+        .body(Body::empty())
+        .unwrap();
+    let res = svc.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT, "{etag:?}");
+    assert_eq!(res.headers()["content-length"], "10");
 }
 
 #[tokio::test]
@@ -1771,12 +1768,22 @@ async fn if_range_not_matching_returns_full_file() {
         .to_str()
         .unwrap()
         .to_owned();
+    let last_modified = res
+        .headers()
+        .get(header::LAST_MODIFIED)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
     let file_len = std::fs::read(README_PATH).unwrap().len();
 
+    // An HTTP-date never matches, not even the current Last-Modified (RFC 9110 §13.1.5):
+    // the ETag can change while the one-second date stays the same.
     for if_range in [
         "\"stale\"".to_owned(),
         format!("W/{etag}"),
         "Thu, 01 Jan 1970 00:00:00 GMT".to_owned(),
+        last_modified,
     ] {
         let svc = ServeDir::new(REPO_ROOT);
         let req = Request::builder()
@@ -1789,6 +1796,82 @@ async fn if_range_not_matching_returns_full_file() {
         assert_eq!(res.status(), StatusCode::OK, "{if_range}");
         assert!(res.headers().get(header::CONTENT_RANGE).is_none());
         assert_eq!(res.headers()["content-length"], file_len.to_string());
+    }
+}
+
+#[tokio::test]
+async fn if_range_with_several_fields_returns_full_file() {
+    let svc = ServeDir::new(REPO_ROOT);
+    let req = Request::builder()
+        .uri("/README.md")
+        .body(Body::empty())
+        .unwrap();
+    let res = svc.oneshot(req).await.unwrap();
+    let etag = res.headers().get(header::ETAG).unwrap().clone();
+
+    let svc = ServeDir::new(REPO_ROOT);
+    let req = Request::builder()
+        .uri("/README.md")
+        .header(header::RANGE, "bytes=0-9")
+        .header(header::IF_RANGE, &etag)
+        .header(header::IF_RANGE, &etag)
+        .body(Body::empty())
+        .unwrap();
+    let res = svc.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn range_is_ignored_for_head() {
+    // RFC 9110 §14.2: Range is defined for GET only.
+    let svc = ServeDir::new(REPO_ROOT);
+    let file_len = std::fs::read(README_PATH).unwrap().len();
+    for range in ["bytes=0-9", "bytes=99999999-"] {
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri("/README.md")
+            .header(header::RANGE, range)
+            .body(Body::empty())
+            .unwrap();
+        let res = svc.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{range}");
+        assert!(res.headers().get(header::CONTENT_RANGE).is_none());
+        assert_eq!(res.headers()["content-length"], file_len.to_string());
+    }
+}
+
+#[tokio::test]
+async fn multi_range_answer_does_not_depend_on_spelling() {
+    // The multi-range decision is made before any validation, so every spelling of the
+    // same request gets the same answer.
+    for ignore in [false, true] {
+        let mut statuses = Vec::new();
+        for range in [
+            "bytes=0-1,4-5",
+            "bytes=00-01,04-05",
+            "BYTES=0-1, 4-5",
+            "bytes=0-1,4-5,",
+        ] {
+            let mut svc = ServeDir::new(REPO_ROOT);
+            if ignore {
+                svc = svc.ignore_multi_range_requests(true);
+            }
+            let req = Request::builder()
+                .uri("/README.md")
+                .header(header::RANGE, range)
+                .body(Body::empty())
+                .unwrap();
+            let res = svc.oneshot(req).await.unwrap();
+            statuses.push((range, res.status()));
+        }
+        let expected = if ignore {
+            StatusCode::OK
+        } else {
+            StatusCode::RANGE_NOT_SATISFIABLE
+        };
+        for (range, status) in statuses {
+            assert_eq!(status, expected, "ignore={ignore} {range}");
+        }
     }
 }
 
@@ -2056,12 +2139,23 @@ mod memory_backend {
     };
     use tokio::io::{AsyncRead, AsyncSeek};
 
+    /// What a test backend answers for a validator hook.
+    #[derive(Clone, Copy)]
+    enum Hook<T> {
+        /// The trait default.
+        Default,
+        /// This value, `None` meaning the hook returns nothing.
+        Set(Option<T>),
+    }
+
     /// In-memory file metadata.
     #[derive(Clone)]
     struct MemMetadata {
         is_dir: bool,
         len: u64,
         modified: SystemTime,
+        etag: Hook<&'static str>,
+        last_modified: Hook<SystemTime>,
     }
 
     impl Metadata for MemMetadata {
@@ -2075,6 +2169,24 @@ mod memory_backend {
 
         fn len(&self) -> u64 {
             self.len
+        }
+
+        fn etag(&self) -> Option<http::HeaderValue> {
+            match self.etag {
+                Hook::Set(etag) => etag.map(http::HeaderValue::from_static),
+                // Same as the trait default, which `TokioBackend` exercises.
+                Hook::Default => {
+                    super::super::headers::ETag::from_metadata(self.len, self.modified)
+                        .map(|etag| etag.into_header_value())
+                }
+            }
+        }
+
+        fn last_modified(&self) -> Option<SystemTime> {
+            match self.last_modified {
+                Hook::Set(time) => time,
+                Hook::Default => Some(self.modified),
+            }
         }
     }
 
@@ -2124,6 +2236,9 @@ mod memory_backend {
         open_error: Option<io::ErrorKind>,
         raw_open_error: Option<i32>,
         metadata_error: Option<io::ErrorKind>,
+        modified: SystemTime,
+        etag: Hook<&'static str>,
+        last_modified: Hook<SystemTime>,
     }
 
     impl MemBackend {
@@ -2134,6 +2249,34 @@ mod memory_backend {
                 open_error: None,
                 raw_open_error: None,
                 metadata_error: None,
+                modified: SystemTime::UNIX_EPOCH,
+                etag: Hook::Default,
+                last_modified: Hook::Default,
+            }
+        }
+
+        fn with_modified(mut self, modified: SystemTime) -> Self {
+            self.modified = modified;
+            self
+        }
+
+        fn with_etag(mut self, etag: Option<&'static str>) -> Self {
+            self.etag = Hook::Set(etag);
+            self
+        }
+
+        fn with_last_modified(mut self, last_modified: Option<SystemTime>) -> Self {
+            self.last_modified = Hook::Set(last_modified);
+            self
+        }
+
+        fn metadata_of(&self, is_dir: bool, len: u64) -> MemMetadata {
+            MemMetadata {
+                is_dir,
+                len,
+                modified: self.modified,
+                etag: self.etag,
+                last_modified: self.last_modified,
             }
         }
 
@@ -2175,6 +2318,7 @@ mod memory_backend {
             let files = self.files.clone();
             let error = self.open_error;
             let raw_error = self.raw_open_error;
+            let backend = self.clone();
             Box::pin(async move {
                 if let Some(error) = error {
                     return Err(io::Error::new(error, "open failed"));
@@ -2184,11 +2328,7 @@ mod memory_backend {
                 }
                 match files.get(&path) {
                     Some(data) => Ok(MemFile {
-                        meta: MemMetadata {
-                            is_dir: false,
-                            len: data.len() as u64,
-                            modified: SystemTime::UNIX_EPOCH,
-                        },
+                        meta: backend.metadata_of(false, data.len() as u64),
                         cursor: std::io::Cursor::new(data.clone()),
                     }),
                     None => Err(io::Error::new(io::ErrorKind::NotFound, "not found")),
@@ -2200,23 +2340,16 @@ mod memory_backend {
             let files = self.files.clone();
             let dirs = self.dirs.clone();
             let error = self.metadata_error;
+            let backend = self.clone();
             Box::pin(async move {
                 if let Some(error) = error {
                     return Err(io::Error::new(error, "metadata failed"));
                 }
                 if dirs.contains(&path) {
-                    return Ok(MemMetadata {
-                        is_dir: true,
-                        len: 0,
-                        modified: SystemTime::UNIX_EPOCH,
-                    });
+                    return Ok(backend.metadata_of(true, 0));
                 }
                 match files.get(&path) {
-                    Some(data) => Ok(MemMetadata {
-                        is_dir: false,
-                        len: data.len() as u64,
-                        modified: SystemTime::UNIX_EPOCH,
-                    }),
+                    Some(data) => Ok(backend.metadata_of(false, data.len() as u64)),
                     None => Err(io::Error::new(io::ErrorKind::NotFound, "not found")),
                 }
             })
@@ -2263,6 +2396,159 @@ mod memory_backend {
         let res = svc.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_into_text(res.into_body()).await, "public");
+    }
+
+    async fn get_from(
+        backend: MemBackend,
+        method: Method,
+        headers: &[(header::HeaderName, &str)],
+    ) -> Response<crate::services::fs::ServeFileSystemResponseBody> {
+        let svc = ServeDir::with_backend("assets", backend);
+        let mut req = Request::builder().method(method).uri("/hello.txt");
+        for (name, value) in headers {
+            req = req.header(name, *value);
+        }
+        svc.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    fn hello(backend: MemBackend) -> MemBackend {
+        backend.with_file("./assets/hello.txt", "Hello, world!")
+    }
+
+    #[tokio::test]
+    async fn etag_and_last_modified_hooks_supply_the_validators() {
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777);
+        let backend = hello(MemBackend::new())
+            .with_etag(Some("\"v7\""))
+            .with_last_modified(Some(time));
+
+        let res = get_from(backend.clone(), Method::GET, &[]).await;
+        assert_eq!(res.headers()[header::ETAG], "\"v7\"");
+        assert_eq!(
+            res.headers()[header::LAST_MODIFIED],
+            "Sun, 06 Nov 1994 08:49:37 GMT"
+        );
+
+        // If-Range and If-None-Match use the hook's ETag.
+        let res = get_from(
+            backend.clone(),
+            Method::GET,
+            &[(header::RANGE, "bytes=0-4"), (header::IF_RANGE, "\"v7\"")],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(res.headers()[header::ETAG], "\"v7\"");
+
+        // 304 keeps the hook's validators.
+        let res = get_from(
+            backend.clone(),
+            Method::GET,
+            &[(header::IF_NONE_MATCH, "\"v7\"")],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(res.headers()[header::ETAG], "\"v7\"");
+        assert_eq!(
+            res.headers()[header::LAST_MODIFIED],
+            "Sun, 06 Nov 1994 08:49:37 GMT"
+        );
+
+        // 416 keeps the ETag.
+        let res = get_from(backend, Method::GET, &[(header::RANGE, "bytes=100-")]).await;
+        assert_eq!(res.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(res.headers()[header::ETAG], "\"v7\"");
+        assert_eq!(res.headers()[header::CONTENT_RANGE], "bytes */13");
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_modified_times_do_not_panic() {
+        let before_epoch = SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        let year_10000 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_800);
+        for time in [before_epoch, year_10000] {
+            let res = get_from(
+                hello(MemBackend::new()).with_modified(time),
+                Method::GET,
+                &[
+                    (header::IF_MODIFIED_SINCE, "Sun, 06 Nov 1994 08:49:37 GMT"),
+                    (header::IF_UNMODIFIED_SINCE, "Sun, 06 Nov 1994 08:49:37 GMT"),
+                ],
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK, "{time:?}");
+            assert!(res.headers().get(header::LAST_MODIFIED).is_none());
+        }
+
+        // The last day that fits.
+        let last = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_799);
+        let res = get_from(
+            hello(MemBackend::new()).with_modified(last),
+            Method::GET,
+            &[],
+        )
+        .await;
+        assert_eq!(
+            res.headers()[header::LAST_MODIFIED],
+            "Fri, 31 Dec 9999 23:59:59 GMT"
+        );
+    }
+
+    #[tokio::test]
+    async fn if_match_star_does_not_need_an_etag() {
+        let backend = hello(MemBackend::new()).with_etag(None);
+        let res = get_from(backend.clone(), Method::GET, &[(header::IF_MATCH, "*")]).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::ETAG).is_none());
+
+        // A list cannot match a missing ETag.
+        let res = get_from(backend, Method::GET, &[(header::IF_MATCH, "\"a\"")]).await;
+        assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
+    }
+
+    #[tokio::test]
+    async fn if_none_match_star_does_not_need_an_etag() {
+        let backend = hello(MemBackend::new()).with_etag(None);
+        for method in [Method::GET, Method::HEAD] {
+            let res = get_from(backend.clone(), method, &[(header::IF_NONE_MATCH, "*")]).await;
+            assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+        }
+
+        // A list cannot match a missing ETag, so the file is served.
+        let res = get_from(backend, Method::GET, &[(header::IF_NONE_MATCH, "\"a\"")]).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn range_is_for_get_only_with_a_backend() {
+        let backend = hello(MemBackend::new());
+        let res = get_from(
+            backend.clone(),
+            Method::GET,
+            &[(header::RANGE, "bytes=0-4")],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+
+        let res = get_from(backend, Method::HEAD, &[(header::RANGE, "bytes=0-4")]).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_LENGTH], "13");
+    }
+
+    #[tokio::test]
+    async fn if_range_date_never_matches_with_a_backend() {
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777);
+        let backend = hello(MemBackend::new())
+            .with_etag(Some("\"v7\""))
+            .with_last_modified(Some(time));
+        let res = get_from(
+            backend,
+            Method::GET,
+            &[
+                (header::RANGE, "bytes=0-4"),
+                (header::IF_RANGE, "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2456,6 +2742,34 @@ async fn range_body_ends_with_the_range() {
 
     assert_eq!(body.size_hint().exact(), Some(2000));
     assert_eq!(to_bytes(body).await.unwrap(), contents[10..2010]);
+}
+
+#[tokio::test]
+async fn range_on_an_empty_file() {
+    // RFC 9110 §14.1.1: for a zero-length representation only a suffix-range with a non-zero
+    // length is satisfiable. A 206 cannot be written for it, so the answer is 200 and empty.
+    for (range, status) in [
+        ("bytes=-5", StatusCode::OK),
+        ("bytes=-1", StatusCode::OK),
+        ("bytes=-0", StatusCode::RANGE_NOT_SATISFIABLE),
+        ("bytes=0-0", StatusCode::RANGE_NOT_SATISFIABLE),
+        ("bytes=0-", StatusCode::RANGE_NOT_SATISFIABLE),
+    ] {
+        let svc = ServeDir::new(TEST_FILES_DIR);
+        let req = Request::builder()
+            .uri("/empty.txt")
+            .header(header::RANGE, range)
+            .body(Body::empty())
+            .unwrap();
+        let res = svc.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), status, "{range}");
+        if status == StatusCode::OK {
+            assert!(res.headers().get(header::CONTENT_RANGE).is_none());
+            assert_eq!(res.headers()[header::CONTENT_LENGTH], "0");
+        } else {
+            assert_eq!(res.headers()[header::CONTENT_RANGE], "bytes */0");
+        }
+    }
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use super::{
-    backend::{Backend, File as _, Metadata as _},
+    backend::{Backend, File as _, Metadata},
     headers::{
         ETag, IfMatch, IfModifiedSince, IfNoneMatch, IfRange, IfUnmodifiedSince, LastModified,
     },
@@ -100,10 +100,7 @@ pub(super) async fn open_file<B: Backend>(
             .get(header::IF_MODIFIED_SINCE)
             .and_then(IfModifiedSince::from_header_value),
     };
-    let if_range = req
-        .headers()
-        .get(header::IF_RANGE)
-        .map(IfRange::from_header_value);
+    let if_range = IfRange::from_headers(req.headers());
 
     let mime = match variant {
         ServeVariant::Directory {
@@ -152,11 +149,7 @@ pub(super) async fn open_file<B: Backend>(
                 Err(err) => return Err(err),
             };
 
-        let last_modified = meta.modified().ok().map(LastModified::from);
-        let etag = meta
-            .modified()
-            .ok()
-            .and_then(|mtime| ETag::from_metadata(meta.len(), mtime));
+        let (etag, last_modified) = validators(&meta);
 
         #[cfg(feature = "tracing")]
         if etag.is_none() {
@@ -170,7 +163,7 @@ pub(super) async fn open_file<B: Backend>(
             return Ok(output);
         }
 
-        let range_header = honored_range(range_header, if_range, &etag, &last_modified);
+        let range_header = honored_range(req.method(), range_header, if_range, etag.as_ref());
         let maybe_range = try_parse_range(
             range_header.as_deref(),
             meta.len(),
@@ -202,11 +195,7 @@ pub(super) async fn open_file<B: Backend>(
 
         let meta = file.metadata().await?;
 
-        let last_modified = meta.modified().ok().map(LastModified::from);
-        let etag = meta
-            .modified()
-            .ok()
-            .and_then(|mtime| ETag::from_metadata(meta.len(), mtime));
+        let (etag, last_modified) = validators(&meta);
 
         #[cfg(feature = "tracing")]
         if etag.is_none() {
@@ -221,7 +210,7 @@ pub(super) async fn open_file<B: Backend>(
         }
 
         let size = meta.len();
-        let range_header = honored_range(range_header, if_range, &etag, &last_modified);
+        let range_header = honored_range(req.method(), range_header, if_range, etag.as_ref());
         let maybe_range =
             try_parse_range(range_header.as_deref(), size, ignore_multi_range_requests);
         let body_len = match maybe_range.as_ref() {
@@ -292,11 +281,8 @@ impl Preconditions {
         if let Some(if_match) = self.if_match {
             // RFC 9110 §13.1.1: "If the field value is '*', the condition is FALSE
             // if the origin server does not have a current representation."
-            // No ETag means no current representation → fail.
-            let passes = etag
-                .map(|etag| if_match.precondition_passes(etag))
-                .unwrap_or(false);
-            if !passes {
+            // The file exists here, so `*` passes even without an ETag.
+            if !if_match.precondition_passes(etag) {
                 return Some(OpenFileOutput::PreconditionFailed);
             }
         } else {
@@ -315,11 +301,9 @@ impl Preconditions {
 
         // Step 3: If-None-Match
         if let Some(if_none_match) = self.if_none_match {
-            // No ETag available → condition is vacuously true (passes), serve normally.
-            let passes = etag
-                .map(|etag| if_none_match.precondition_passes(etag))
-                .unwrap_or(true);
-            if !passes {
+            // RFC 9110 §13.1.2: `*` fails whenever a current representation exists, even
+            // without an ETag; a list cannot match a missing ETag.
+            if !if_none_match.precondition_passes(etag) {
                 return Some(OpenFileOutput::NotModified {
                     etag: etag.cloned(),
                     last_modified: last_modified.map(|lm| LastModified(lm.0)),
@@ -496,15 +480,28 @@ async fn maybe_redirect_or_append_path<B: Backend>(
     }
 }
 
-/// Drops the Range header when an If-Range header does not match the file (RFC 9110 §13.1.5).
+/// The validators sent with the response and used by the preconditions.
+fn validators<M: Metadata>(meta: &M) -> (Option<ETag>, Option<LastModified>) {
+    let etag = meta.etag().map(ETag::from_header_value);
+    let last_modified = meta
+        .last_modified()
+        .and_then(LastModified::from_system_time);
+    (etag, last_modified)
+}
+
+/// Drops the Range header when it does not apply: Range is defined for GET only
+/// (RFC 9110 §14.2), and an If-Range that does not match ignores it (§13.1.5).
 fn honored_range(
+    method: &Method,
     range_header: Option<String>,
     if_range: Option<IfRange>,
-    etag: &Option<ETag>,
-    last_modified: &Option<LastModified>,
+    etag: Option<&ETag>,
 ) -> Option<String> {
+    if method != Method::GET {
+        return None;
+    }
     match if_range {
-        Some(if_range) if !if_range.matches(etag.as_ref(), last_modified.as_ref()) => None,
+        Some(if_range) if !if_range.matches(etag) => None,
         _ => range_header,
     }
 }
@@ -540,12 +537,13 @@ fn try_parse_range(
         };
     }
 
-    Some(
-        parsed
-            .validate(file_size)
-            .map_err(|_| RangeError::Unsatisfiable)
-            .and_then(|mut ranges| ranges.pop().ok_or(RangeError::Unsatisfiable)),
-    )
+    // `validate` returns no range only for an empty file and a suffix-range with a non-zero
+    // length. That is satisfiable (RFC 9110 §14.1.1) but a 206 cannot describe zero bytes in
+    // Content-Range, so the Range is ignored and the empty representation is sent as 200.
+    match parsed.validate(file_size) {
+        Ok(mut ranges) => ranges.pop().map(Ok),
+        Err(_) => Some(Err(RangeError::Unsatisfiable)),
+    }
 }
 
 /// Whether `s` is an RFC 9110 token (section 5.6.2).

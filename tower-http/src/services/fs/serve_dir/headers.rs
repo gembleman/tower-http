@@ -26,6 +26,11 @@ impl ETag {
         HeaderValue::from_str(&value).ok().map(ETag)
     }
 
+    /// Wraps a validator supplied by [`Metadata::etag`](super::backend::Metadata::etag).
+    pub(super) fn from_header_value(value: HeaderValue) -> Self {
+        ETag(value)
+    }
+
     pub(super) fn into_header_value(self) -> HeaderValue {
         self.0
     }
@@ -64,13 +69,15 @@ impl IfNoneMatch {
     /// Returns true if the precondition passes (none of the ETags match).
     /// A failed precondition (returns false) means we should return 304.
     ///
-    /// Uses weak comparison per RFC 9110 §13.1.2.
-    pub(super) fn precondition_passes(&self, etag: &ETag) -> bool {
+    /// Uses weak comparison per RFC 9110 §13.1.2. `*` fails whenever a current
+    /// representation exists, which is always true here: the caller opened the file.
+    /// Without an ETag nothing else can match.
+    pub(super) fn precondition_passes(&self, etag: Option<&ETag>) -> bool {
         let bytes = self.0.as_bytes();
         if bytes == b"*" {
             return false;
         }
-        !for_each_etag(bytes, |tag| etag.weak_eq(tag))
+        etag.map_or(true, |etag| !for_each_etag(bytes, |tag| etag.weak_eq(tag)))
     }
 }
 
@@ -88,13 +95,17 @@ impl IfMatch {
     /// Returns true if the precondition passes (at least one ETag matches).
     /// A failed precondition (returns false) means we should return 412.
     ///
-    /// Uses strong comparison per RFC 9110 §13.1.1.
-    pub(super) fn precondition_passes(&self, etag: &ETag) -> bool {
+    /// Uses strong comparison per RFC 9110 §13.1.1. `*` matches whenever a current
+    /// representation exists, which is always true here: the caller opened the file.
+    /// Without an ETag nothing else can match.
+    pub(super) fn precondition_passes(&self, etag: Option<&ETag>) -> bool {
         let bytes = self.0.as_bytes();
         if bytes == b"*" {
             return true;
         }
-        for_each_etag(bytes, |tag| etag.strong_eq(tag))
+        etag.map_or(false, |etag| {
+            for_each_etag(bytes, |tag| etag.strong_eq(tag))
+        })
     }
 }
 
@@ -142,9 +153,14 @@ fn trim_ows(bytes: &[u8]) -> &[u8] {
 
 pub(super) struct LastModified(pub(super) HttpDate);
 
-impl From<SystemTime> for LastModified {
-    fn from(time: SystemTime) -> Self {
-        LastModified(time.into())
+impl LastModified {
+    /// `None` for times an HTTP-date cannot hold (before 1970, from year 10000 on).
+    /// `HttpDate::from` panics on them.
+    pub(super) fn from_system_time(time: SystemTime) -> Option<Self> {
+        /// 10000-01-01T00:00:00Z in seconds since the epoch.
+        const HTTP_DATE_END_SECS: u64 = 253_402_300_800;
+        let secs = time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+        (secs < HTTP_DATE_END_SECS).then(|| LastModified(time.into()))
     }
 }
 
@@ -181,33 +197,27 @@ impl IfUnmodifiedSince {
 }
 
 /// Parsed `If-Range` header (RFC 9110 §13.1.5).
-pub(super) enum IfRange {
-    ETag(HeaderValue),
-    Date(HttpDate),
-}
+///
+/// Only a single entity tag that strongly matches the current one holds. An HTTP-date
+/// never does: `Last-Modified` has one-second resolution, and the ETag can include a
+/// change counter (NTFS ChangeTime) that moves while the date stays the same, so the
+/// date is not a strong validator here. Several `If-Range` fields are ambiguous and
+/// never hold either. A value that is not an entity tag can never match.
+pub(super) struct IfRange(Option<HeaderValue>);
 
 impl IfRange {
-    /// Convert a header value into an IfRange. Values that are neither an entity tag
-    /// nor a date can never match, so they are kept as an entity tag.
-    pub(super) fn from_header_value(value: &HeaderValue) -> IfRange {
-        match value.to_str().ok().and_then(|value| value.parse().ok()) {
-            Some(date) => IfRange::Date(date),
-            None => IfRange::ETag(value.clone()),
-        }
+    /// Reads the `If-Range` fields of a request; `None` if there is none.
+    pub(super) fn from_headers(headers: &http::HeaderMap) -> Option<IfRange> {
+        let mut values = headers.get_all(http::header::IF_RANGE).iter();
+        let first = values.next()?;
+        Some(IfRange(values.next().is_none().then(|| first.clone())))
     }
 
-    /// Returns true if the Range header should be honored: an entity tag must match
-    /// with the strong comparison, and a date must equal the last modification time.
-    pub(super) fn matches(
-        &self,
-        etag: Option<&ETag>,
-        last_modified: Option<&LastModified>,
-    ) -> bool {
-        match self {
-            IfRange::ETag(value) => etag.map_or(false, |etag| etag.strong_eq(value.as_bytes())),
-            IfRange::Date(date) => {
-                last_modified.map_or(false, |last_modified| *date == last_modified.0)
-            }
+    /// Returns true if the Range header should be honored.
+    pub(super) fn matches(&self, etag: Option<&ETag>) -> bool {
+        match (&self.0, etag) {
+            (Some(value), Some(etag)) => etag.strong_eq(value.as_bytes()),
+            _ => false,
         }
     }
 }
@@ -285,5 +295,81 @@ mod tests {
         });
         assert!(found);
         assert_eq!(count, 2);
+    }
+
+    fn etag(value: &'static str) -> ETag {
+        ETag::from_header_value(HeaderValue::from_static(value))
+    }
+
+    #[test]
+    fn last_modified_rejects_unrepresentable_times() {
+        use std::time::Duration;
+        let epoch = SystemTime::UNIX_EPOCH;
+        assert!(LastModified::from_system_time(epoch).is_some());
+        assert!(
+            LastModified::from_system_time(epoch + Duration::from_secs(253_402_300_799)).is_some()
+        );
+        assert!(
+            LastModified::from_system_time(epoch + Duration::from_secs(253_402_300_800)).is_none()
+        );
+        assert!(LastModified::from_system_time(epoch - Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn if_match_star_passes_without_etag() {
+        let star = IfMatch::from_header_value(&HeaderValue::from_static("*")).unwrap();
+        assert!(star.precondition_passes(None));
+        assert!(star.precondition_passes(Some(&etag("\"a\""))));
+
+        let list = IfMatch::from_header_value(&HeaderValue::from_static("\"a\"")).unwrap();
+        assert!(!list.precondition_passes(None));
+        assert!(list.precondition_passes(Some(&etag("\"a\""))));
+        assert!(!list.precondition_passes(Some(&etag("\"b\""))));
+    }
+
+    #[test]
+    fn if_none_match_star_fails_without_etag() {
+        let star = IfNoneMatch::from_header_value(&HeaderValue::from_static("*")).unwrap();
+        assert!(!star.precondition_passes(None));
+        assert!(!star.precondition_passes(Some(&etag("\"a\""))));
+
+        let list = IfNoneMatch::from_header_value(&HeaderValue::from_static("\"a\"")).unwrap();
+        assert!(list.precondition_passes(None));
+        assert!(!list.precondition_passes(Some(&etag("W/\"a\""))));
+        assert!(list.precondition_passes(Some(&etag("\"b\""))));
+    }
+
+    #[test]
+    fn if_range_holds_only_for_one_matching_strong_etag() {
+        let mut headers = http::HeaderMap::new();
+        assert!(IfRange::from_headers(&headers).is_none());
+
+        let current = etag("\"a\"");
+        headers.insert(http::header::IF_RANGE, HeaderValue::from_static("\"a\""));
+        let if_range = IfRange::from_headers(&headers).unwrap();
+        assert!(if_range.matches(Some(&current)));
+        assert!(!if_range.matches(None));
+        assert!(!if_range.matches(Some(&etag("\"b\""))));
+
+        headers.insert(http::header::IF_RANGE, HeaderValue::from_static("W/\"a\""));
+        assert!(!IfRange::from_headers(&headers)
+            .unwrap()
+            .matches(Some(&current)));
+
+        // A date never matches, even one equal to the current Last-Modified.
+        headers.insert(
+            http::header::IF_RANGE,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+        );
+        assert!(!IfRange::from_headers(&headers)
+            .unwrap()
+            .matches(Some(&current)));
+
+        // Several fields are ambiguous.
+        headers.insert(http::header::IF_RANGE, HeaderValue::from_static("\"a\""));
+        headers.append(http::header::IF_RANGE, HeaderValue::from_static("\"a\""));
+        assert!(!IfRange::from_headers(&headers)
+            .unwrap()
+            .matches(Some(&current)));
     }
 }

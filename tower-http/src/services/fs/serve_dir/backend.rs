@@ -3,6 +3,8 @@
 //! The [`Backend`] trait abstracts file system operations so that `ServeDir` can serve
 //! files from sources other than the local filesystem (e.g. rust-embed, include_dir, S3).
 
+use super::headers::ETag;
+use http::HeaderValue;
 use std::{future::Future, io, path::PathBuf, pin::Pin, time::SystemTime};
 use tokio::io::{AsyncRead, AsyncSeek};
 
@@ -18,6 +20,26 @@ pub trait Metadata: Send + 'static {
 
     /// Returns the size of the file in bytes.
     fn len(&self) -> u64;
+
+    /// Returns the strong entity-tag (RFC 9110 §8.8.3, including the quotes) of the
+    /// representation, or `None` if it has none.
+    ///
+    /// The default derives it from [`len`](Metadata::len) and
+    /// [`modified`](Metadata::modified), as before this hook existed. A backend that knows
+    /// something more precise (a change counter, a content hash) should override it.
+    fn etag(&self) -> Option<HeaderValue> {
+        let modified = self.modified().ok()?;
+        ETag::from_metadata(self.len(), modified).map(ETag::into_header_value)
+    }
+
+    /// Returns the time sent as `Last-Modified` and compared by `If-Modified-Since` and
+    /// `If-Unmodified-Since` (RFC 9110 §8.8.2), or `None` if there is none.
+    ///
+    /// The default is [`modified`](Metadata::modified). Times that cannot be written as an
+    /// HTTP-date (before 1970 or after year 9999) are treated as `None`.
+    fn last_modified(&self) -> Option<SystemTime> {
+        self.modified().ok()
+    }
 
     /// Returns `true` if the file is empty (zero bytes).
     fn is_empty(&self) -> bool {
