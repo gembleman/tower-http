@@ -2412,6 +2412,78 @@ mod memory_backend {
         assert_eq!(body, "Hello, world!");
     }
 
+    /// Answers like the inner backend, except that every metadata lookup after the first one
+    /// and every opened file report a directory: the path changed from a file to a directory
+    /// while being served.
+    #[derive(Clone)]
+    struct FileBecomesDirBackend {
+        inner: MemBackend,
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Backend for FileBecomesDirBackend {
+        type File = MemFile;
+        type Metadata = MemMetadata;
+        type OpenFuture = <MemBackend as Backend>::OpenFuture;
+        type MetadataFuture = <MemBackend as Backend>::MetadataFuture;
+
+        fn open(&self, path: PathBuf) -> Self::OpenFuture {
+            let open = self.inner.open(path);
+            Box::pin(async move {
+                let mut file = open.await?;
+                file.meta.is_dir = true;
+                Ok(file)
+            })
+        }
+
+        fn metadata(&self, path: PathBuf) -> Self::MetadataFuture {
+            let lookup = self
+                .lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if lookup == 0 {
+                return self.inner.metadata(path);
+            }
+            let meta = self.inner.metadata_of(true, 4096);
+            Box::pin(async move { Ok(meta) })
+        }
+    }
+
+    #[tokio::test]
+    async fn head_of_a_path_that_became_a_directory_is_not_a_file_response() {
+        let backend = FileBecomesDirBackend {
+            inner: MemBackend::new().with_file("./assets/x", "data"),
+            lookups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let svc = ServeDir::with_backend("assets", backend.clone());
+
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri("/x")
+            .body(Body::empty())
+            .unwrap();
+        let res = svc.oneshot(req).await.unwrap();
+
+        // The second lookup is the HEAD one, so the flip was exercised.
+        assert!(backend.lookups.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(res.headers().get(header::ETAG).is_none());
+        assert!(res.headers().get(header::CONTENT_LENGTH).is_none());
+    }
+
+    #[tokio::test]
+    async fn get_of_a_path_that_became_a_directory_is_not_found() {
+        let backend = FileBecomesDirBackend {
+            inner: MemBackend::new().with_file("./assets/x", "data"),
+            lookups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let svc = ServeDir::with_backend("assets", backend);
+
+        let req = Request::builder().uri("/x").body(Body::empty()).unwrap();
+        let res = svc.oneshot(req).await.unwrap();
+
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn reject_windows_alternate_data_stream_paths() {

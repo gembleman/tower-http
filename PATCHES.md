@@ -35,6 +35,13 @@ Branch `fsrs` is upstream main plus the merged open PRs #774, #773, #757, #759, 
    RFC 9110 section 14.1.1 ("the only satisfiable form of range-spec in a GET request is a
    suffix-range with a non-zero suffix-length").
 
+8. HEAD rechecks the type of the metadata it answers from (`open_file.rs`). `ServeDir` classifies
+   the path with one lookup and HEAD reads metadata again; if the path became a directory in
+   between, HEAD now answers not-found (fallback or 404) instead of a file response with the
+   directory's validators and length (test `head_of_a_path_that_became_a_directory_is_not_a_file_response`).
+   GET does the same when the file it opened reports a directory, instead of failing on the first
+   read (test `get_of_a_path_that_became_a_directory_is_not_found`).
+
 Not patched, covered by upstream PRs: units case-insensitive and unknown units ignored (#755),
 http-range-header 1.x, empty-file ranges and multi-range `.len()` (#761). Multi-range requests
 are decided before validation in `try_parse_range`, so spellings such as `bytes=00-01,04-05`

@@ -143,6 +143,12 @@ pub(super) async fn open_file<B: Backend>(
                 Err(err) => return Err(err),
             };
 
+        // The path was classified by an earlier lookup; it can have become a directory since.
+        // A GET cannot serve it as a file, so a HEAD must not describe it as one either.
+        if meta.is_dir() {
+            return Ok(OpenFileOutput::FileNotFound);
+        }
+
         let (etag, last_modified) = validators(&meta);
 
         #[cfg(feature = "tracing")]
@@ -188,6 +194,12 @@ pub(super) async fn open_file<B: Backend>(
             };
 
         let meta = file.metadata().await?;
+
+        // Opening a directory can succeed (Unix) and only fail on the first read; answer it
+        // the way HEAD does.
+        if meta.is_dir() {
+            return Ok(OpenFileOutput::FileNotFound);
+        }
 
         let (etag, last_modified) = validators(&meta);
 
