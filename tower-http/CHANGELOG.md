@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   response, which avoids a delay of about 40 ms on Linux keep-alive connections without
   `TCP_NODELAY` for files of up to two chunks. The body reports its exact size and no longer reads past the end of the file.
   An error reading that first chunk now fails the request instead of the body
+- `fs`: `ServeDir` and `ServeFile` now ignore a `Range` header whose unit is not
+  `bytes` and send the full file with `200 OK` instead of `416 Range Not Satisfiable`,
+  and they accept the `bytes` unit in any case (`Bytes=0-0`)
 
 # 0.7.1
 
